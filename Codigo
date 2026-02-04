@@ -1,0 +1,489 @@
+/*
+Nome ALUNO A- João Tomás Martins
+Nome ALUNO B- Francisco Simão
+IPLEIRIA - Instituto Politécnico de Leiria
+ESTG - Escola Superior de Tecnologia e Gestão
+EAU- Licenciatura em Engenharia Automovel
+SEEV - Sistemas Elétricos e Eletrónicos de Veículos
+
+LINK:
+*/
+
+// Bibliotecas necessárias para SPI, I2C, TFT e sensores
+#include "Arduino.h"
+#include <SPI.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <VL53L0X.h>
+#include <driver/ledc.h>
+
+// ---------------- LCD TFT ----------------
+#define TFT_CS 5
+#define TFT_DC 13
+#define TFT_MOSI 23
+#define TFT_MISO -1
+#define TFT_SCLK 18
+#define TFT_RST -1
+
+Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_MISO, TFT_RST);
+
+// ---------------- VL53L0X ----------------
+#define XSHUT_1 32
+#define XSHUT_2 33
+#define XSHUT_3 25
+#define ADDR_1 0x30
+#define ADDR_2 0x31
+#define ADDR_3 0x32
+
+VL53L0X s1, s2, s3;
+
+// -----------------FSR402--------------
+#define FSR_PIN 35
+#define FSR_THRESHOLD 1000
+
+// ---------------- Potenciometro -------------
+#define POT_PIN 34
+
+// ------------------- PINOS L298N -------------------
+#define IN1 17
+#define IN2 27
+#define IN3 4
+#define IN4 16
+
+#define ENA 12   // Enable motor A
+#define ENB 12   // Enable motor B
+
+// ---------------- PWM ESP32 ----------------
+#define MOTOR_PWM_CHANNEL 0
+#define MOTOR_PWM_FREQ    20000
+#define MOTOR_PWM_RES     8
+
+// ---------------- BOTÕES MODO ----------------
+#define BOTAO_AUTO 14   // ativa modo automático
+#define BOTAO_MAN  19   // ativa modo manual
+
+volatile bool modoAutomatico = false; // false = MANUAL (arranque), true = AUTO
+
+// ---------------- Estruturas ----------------
+struct DistData {
+    int d1, d2, d3;
+    int h1, h2, h3;
+};
+
+struct VelocidadeData {
+    float velocidade;
+};
+
+// Queue para comunicação da Velocidade
+QueueHandle_t qVel;
+
+// Distâncias globais (mm), protegidas por mutex
+volatile int g_d1 = 1000;
+volatile int g_d2 = 1000;
+volatile int g_d3 = 1000;
+SemaphoreHandle_t xDistMutex;
+
+
+// Mutex para proteger o TFT
+SemaphoreHandle_t xTFTMutex;
+
+// Flag global de acidente
+volatile bool acidente = false;
+
+int last_h1 = -1;
+int last_h2 = -1;
+int last_h3 = -1;
+float last_vel = 0.0;
+
+// ---------------- Funções auxiliares ----------------
+uint16_t getColor(int d) {
+    if (d < 100) return ILI9341_RED;
+    if (d < 250) return ILI9341_GREEN;
+    return ILI9341_BLUE;
+}
+
+// ---------------- TASK: Leitura dos sensores de distância ----------------
+void taskReadSensors(void *pv) {
+    const int MIN_DIST = 50;
+    const int MAX_DIST = 1000;
+    const int maxH = 200;
+
+    while (true) {
+
+        if (acidente) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        DistData data;
+
+        data.d1 = s1.readRangeContinuousMillimeters();
+        data.d2 = s2.readRangeContinuousMillimeters();
+        data.d3 = s3.readRangeContinuousMillimeters();
+
+        bool distanciaPerigosa = (data.d1 < 100 || data.d2 < 100 || data.d3 < 100);
+        (void)distanciaPerigosa;
+
+        data.h1 = constrain(map(data.d1, MIN_DIST, MAX_DIST, maxH, 0), 0, maxH);
+        data.h2 = constrain(map(data.d2, MIN_DIST, MAX_DIST, maxH, 0), 0, maxH);
+        data.h3 = constrain(map(data.d3, MIN_DIST, MAX_DIST, maxH, 0), 0, maxH);
+
+        if (xDistMutex && xSemaphoreTake(xDistMutex, portMAX_DELAY)) {
+            g_d1 = data.d1;
+            g_d2 = data.d2;
+            g_d3 = data.d3;
+            xSemaphoreGive(xDistMutex);
+        }
+
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+// ---------------- TASK: Leitura do sensor de pressão -----------------
+void taskPressao(void *pv) {
+    while (true) {
+
+        if (acidente) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        int fsr = analogRead(FSR_PIN);
+
+        int d1, d2, d3;
+        bool distanciaPerigosa = false;
+
+        if (xDistMutex && xSemaphoreTake(xDistMutex, pdMS_TO_TICKS(5))) {
+            d1 = g_d1;
+            d2 = g_d2;
+            d3 = g_d3;
+            xSemaphoreGive(xDistMutex);
+        } else {
+            d1 = d2 = d3 = 1000;
+        }
+
+        if (d1 < 100 || d2 < 100 || d3 < 100) {
+            distanciaPerigosa = true;
+        }
+
+        if (!modoAutomatico && distanciaPerigosa && fsr > FSR_THRESHOLD) {
+        	acidente = true;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+// ---------------- TASK: Atualização Velocidade (MANUAL) -----------------
+void taskVelocidade(void *pv) {
+    while (true) {
+
+        if (acidente) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        // No modo automático, ignoramos o potenciómetro
+        if (modoAutomatico) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        int leitura = analogRead(POT_PIN);
+        float velocidade = map(leitura, 0, 4095, 0, 800);
+        velocidade /= 100.0;
+
+        VelocidadeData v;
+        v.velocidade = velocidade;
+
+        xQueueOverwrite(qVel, &v);
+
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// ---------------- TASK: Motores (MANUAL + AUTOMATICO) -----------------
+void taskMotores(void *pv) {
+    VelocidadeData vel;
+
+    const int PWM_MIN = 200;
+    const int PWM_MAX = 255;
+
+    pinMode(IN1, OUTPUT);
+    pinMode(IN2, OUTPUT);
+    pinMode(IN3, OUTPUT);
+    pinMode(IN4, OUTPUT);
+    pinMode(ENA, OUTPUT);
+    pinMode(ENB, OUTPUT);
+
+    ledc_timer_config_t timer = {
+        .speed_mode = LEDC_HIGH_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_8_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = MOTOR_PWM_FREQ,
+        .clk_cfg = LEDC_AUTO_CLK
+    };
+    ledc_timer_config(&timer);
+
+    ledc_channel_config_t channel = {
+        .gpio_num = ENA,
+        .speed_mode = LEDC_HIGH_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0
+    };
+    ledc_channel_config(&channel);
+
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, HIGH);
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, HIGH);
+
+    while (true) {
+
+        if (acidente) {
+            ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, 0);
+            ledc_update_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        int pwm = 0;
+        float velocidadeAtual = 0.0;
+
+        if (modoAutomatico) {
+            int d1, d2, d3;
+
+            if (xDistMutex && xSemaphoreTake(xDistMutex, pdMS_TO_TICKS(5))) {
+                d1 = g_d1;
+                d2 = g_d2;
+                d3 = g_d3;
+                xSemaphoreGive(xDistMutex);
+            } else {
+                d1 = d2 = d3 = 1000;
+            }
+
+            int dMin = min(d1, min(d2, d3));
+
+            if (dMin < 100) {
+                pwm = 0;
+                velocidadeAtual = 0.0;
+            } else {
+                pwm = map(dMin, 100, 800, PWM_MIN, PWM_MAX);
+                pwm = constrain(pwm, PWM_MIN, PWM_MAX);
+                velocidadeAtual = map(pwm, PWM_MIN, PWM_MAX, 0, 80) / 10.0;
+            }
+
+            VelocidadeData v;
+            v.velocidade = velocidadeAtual;
+            xQueueOverwrite(qVel, &v);
+
+        } else {
+            if (xQueueReceive(qVel, &vel, 0)) {
+                velocidadeAtual = vel.velocidade;
+                last_vel = velocidadeAtual;
+            } else {
+                velocidadeAtual = last_vel;
+            }
+
+            pwm = map(velocidadeAtual * 10, 0, 80, 0, 255);
+            pwm = constrain(pwm, 0, 255);
+        }
+
+        // comum aos dois modos
+        ledc_set_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0, pwm);
+        ledc_update_duty(LEDC_HIGH_SPEED_MODE, LEDC_CHANNEL_0);
+
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// ---------------- TASK: Atualização do Display ----------------
+void taskUpdateDisplay(void *pv) {
+    const int maxH = 200;
+    bool acidenteMostrado = false;
+
+    VelocidadeData vel;
+    int d1, d2, d3;
+
+    // últimos valores válidos
+    int last_d1 = 1000;
+    int last_d2 = 1000;
+    int last_d3 = 1000;
+
+    while (true) {
+
+        // ---------------- ACIDENTE ----------------
+        if (acidente) {
+            if (!acidenteMostrado) {
+                if (xSemaphoreTake(xTFTMutex, portMAX_DELAY)) {
+                    tft.fillScreen(ILI9341_BLACK);
+                    tft.setCursor(40, 120);
+                    tft.setTextColor(ILI9341_RED);
+                    tft.setTextSize(3);
+                    tft.print("ACIDENTE");
+                    tft.setCursor(40, 160);
+                    tft.print("DETETADO");
+                    xSemaphoreGive(xTFTMutex);
+                }
+                acidenteMostrado = true;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        // ---------------- RECEBER TODOS OS DADOS PRIMEIRO ----------------
+
+        // velocidade
+        if (xQueueReceive(qVel, &vel, 0)) {
+            last_vel = vel.velocidade;
+        }
+
+        // distâncias
+        if (xDistMutex && xSemaphoreTake(xDistMutex, pdMS_TO_TICKS(5))) {
+            last_d1 = g_d1;
+            last_d2 = g_d2;
+            last_d3 = g_d3;
+            xSemaphoreGive(xDistMutex);
+        } else {
+            last_d1 = last_d2 = last_d3 = 1000;
+        }
+
+
+        // calcular alturas
+        int h1 = constrain(map(last_d1, 50, 1000, maxH, 0), 0, maxH);
+        int h2 = constrain(map(last_d2, 50, 1000, maxH, 0), 0, maxH);
+        int h3 = constrain(map(last_d3, 50, 1000, maxH, 0), 0, maxH);
+
+        // ---------------- DESENHAR TUDO DE UMA VEZ ----------------
+        if (xSemaphoreTake(xTFTMutex, portMAX_DELAY)) {
+
+            // velocidade
+            tft.fillRect(20, 40, 200, 40, ILI9341_BLACK);
+            tft.setCursor(20, 40);
+            tft.setTextColor(ILI9341_WHITE);
+            tft.setTextSize(2);
+            tft.print("Vel: ");
+            tft.print(last_vel, 1);
+            tft.print(" km/h");
+
+            // modo
+            tft.setCursor(20, 60);
+            tft.print("Modo: ");
+            tft.print(modoAutomatico ? "AUTO" : "MANUAL");
+
+            // barras
+            tft.fillRect(20, 100, 50, maxH, ILI9341_BLACK);
+            tft.fillRect(20, 100 + (maxH - h1), 50, h1, getColor(last_d1));
+
+            tft.fillRect(95, 100, 50, maxH, ILI9341_BLACK);
+            tft.fillRect(95, 100 + (maxH - h2), 50, h2, getColor(last_d2));
+
+            tft.fillRect(170, 100, 50, maxH, ILI9341_BLACK);
+            tft.fillRect(170, 100 + (maxH - h3), 50, h3, getColor(last_d3));
+
+            xSemaphoreGive(xTFTMutex);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(30)); // mais suave
+    }
+}
+
+
+// ---------------- TASK: Gestão dos modos (botões) ----------------
+void taskModo(void *pv) {
+    pinMode(BOTAO_AUTO, INPUT_PULLUP);
+    pinMode(BOTAO_MAN, INPUT_PULLUP);
+
+    bool lastAuto = HIGH;
+    bool lastMan  = HIGH;
+    unsigned long lastChange = 0;
+    const unsigned long debounce = 150;
+
+    while (true) {
+        bool a = digitalRead(BOTAO_AUTO);
+        bool m = digitalRead(BOTAO_MAN);
+        unsigned long now = millis();
+
+        if (a == LOW && lastAuto == HIGH && (now - lastChange) > debounce) {
+            modoAutomatico = true;
+            lastChange = now;
+        }
+
+        if (m == LOW && lastMan == HIGH && (now - lastChange) > debounce) {
+            modoAutomatico = false;
+            lastChange = now;
+        }
+
+        lastAuto = a;
+        lastMan  = m;
+
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+
+// ---------------- SETUP ----------------
+void setup() {
+    Serial.begin(115200);
+    Wire.begin();
+
+    xTFTMutex = xSemaphoreCreateMutex();
+
+    xDistMutex = xSemaphoreCreateMutex();
+
+    tft.begin();
+    tft.fillScreen(ILI9341_BLACK);
+    tft.setRotation(4);
+    tft.setTextSize(2);
+
+    tft.drawRect(17, 97, 56, 206, ILI9341_WHITE);
+    tft.drawRect(92, 97, 56, 206, ILI9341_WHITE);
+    tft.drawRect(167, 97, 56, 206, ILI9341_WHITE);
+
+// ---------------- Inicialização dos sensores ----------------
+    pinMode(XSHUT_1, OUTPUT);
+    pinMode(XSHUT_2, OUTPUT);
+    pinMode(XSHUT_3, OUTPUT);
+
+    digitalWrite(XSHUT_1, LOW);
+    digitalWrite(XSHUT_2, LOW);
+    digitalWrite(XSHUT_3, LOW);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    digitalWrite(XSHUT_1, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    s1.init(true);
+    s1.setAddress(ADDR_1);
+
+    digitalWrite(XSHUT_2, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    s2.init(true);
+    s2.setAddress(ADDR_2);
+
+    digitalWrite(XSHUT_3, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    s3.init(true);
+    s3.setAddress(ADDR_3);
+
+    s1.startContinuous();
+    s2.startContinuous();
+    s3.startContinuous();
+
+    qVel = xQueueCreate(1, sizeof(VelocidadeData));
+
+    xTaskCreatePinnedToCore(taskReadSensors,"ReadSensors",4096, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(taskUpdateDisplay,"UpdateDisplay",8192, NULL, 1, NULL, 1);
+    xTaskCreatePinnedToCore(taskPressao,"Pressao",4096, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(taskVelocidade,"Velocidade",2048, NULL, 1, NULL, 1);
+    xTaskCreatePinnedToCore(taskMotores,"Motores",2048, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(taskModo,"Modo",2048, NULL, 2, NULL, 1);
+}
+
+void loop() {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
